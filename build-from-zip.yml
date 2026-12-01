@@ -1,0 +1,100 @@
+name: Build Android APK from uploaded ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-from-zip.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK components for llama.cpp
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;27.2.12479018" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Extract project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="./e_de_epic_ai_llm_offline_v5_kotlin_fix.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Expected project ZIP not found: $ZIP_FILE"
+            echo "Keep only the intended project ZIP in the repository root, or update ZIP_FILE in this workflow."
+            exit 1
+          fi
+          mkdir -p extracted-project
+          unzip -oq "$ZIP_FILE" -d extracted-project
+          PACKAGE_FILE="$(find extracted-project -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
+          if [ -z "$PACKAGE_FILE" ]; then
+            echo "package.json was not found inside the ZIP."
+            exit 1
+          fi
+          APP_DIR="$(dirname "$PACKAGE_FILE")"
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $APP_DIR"
+
+      - name: Install dependencies and build web app
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Create and sync Android project
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply Kotlin Gradle compatibility patch to llama bridge
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          if [ ! -f scripts/fix-dvai-kotlin-gradle.mjs ]; then
+            echo "Missing scripts/fix-dvai-kotlin-gradle.mjs in the extracted project."
+            exit 1
+          fi
+          node scripts/fix-dvai-kotlin-gradle.mjs
+          echo "Checking that the patch was applied..."
+          grep -nE "apply plugin: ['\"]org.jetbrains.kotlin.android['\"]|id ['\"]org.jetbrains.kotlin.android['\"]" \
+            node_modules/@dvai-bridge/capacitor-llama/android/build.gradle
+
+      - name: Build debug APK
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: e-de-epic-ai-debug-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
